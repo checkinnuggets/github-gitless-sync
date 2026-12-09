@@ -18,7 +18,12 @@ import MetadataStore, {
 import EventsListener from "./events-listener";
 import { GitHubSyncSettings } from "./settings/settings";
 import Logger, { LOG_FILE_NAME } from "./logger";
-import { decodeBase64String, hasTextExtension, isHiddenPath } from "./utils";
+import {
+  decodeBase64String,
+  hasTextExtension,
+  isHiddenPath,
+  isPortablePath,
+} from "./utils";
 import GitHubSyncPlugin from "./main";
 import { BlobReader, Entry, Uint8ArrayWriter, ZipReader } from "@zip.js/zip.js";
 
@@ -224,6 +229,14 @@ export default class SyncManager {
           return;
         }
 
+        // Directory entries end with a slash, strip it before checking
+        if (!isPortablePath(targetPath.replace(/\/$/, ""))) {
+          // Writing this might fail or even land outside the vault,
+          // the user is told about it once the ZIP is extracted.
+          await this.logger.info("Skipping unportable path", targetPath);
+          return;
+        }
+
         if (entry.directory) {
           const normalizedPath = normalizePath(targetPath);
           await this.vault.adapter.mkdir(normalizedPath);
@@ -277,6 +290,7 @@ export default class SyncManager {
     );
 
     await this.logger.info("Extracted zip");
+    await this.notifyUnportableFiles(Object.keys(files));
 
     const newTreeFiles = Object.keys(files)
       .map((filePath: string) => ({
@@ -314,10 +328,13 @@ export default class SyncManager {
         }),
     );
     // Add files that are in the manifest but not in the tree.
+    // Unportable files were already reported above and are never uploaded.
     await Promise.all(
       Object.keys(this.metadataStore.data.files)
         .filter((filePath: string) => {
-          return !Object.keys(files).contains(filePath);
+          return (
+            !Object.keys(files).contains(filePath) && isPortablePath(filePath)
+          );
         })
         .map(async (filePath: string) => {
           const normalizedPath = normalizePath(filePath);
@@ -378,8 +395,12 @@ export default class SyncManager {
         .filter((filePath: string) => {
           // We should not try to sync deleted files, this can happen when
           // the user renames or deletes files after enabling the plugin but
-          // before syncing for the first time
-          return !this.metadataStore.data.files[filePath].deleted;
+          // before syncing for the first time.
+          // Unportable files are never uploaded, the user is told about them below.
+          return (
+            !this.metadataStore.data.files[filePath].deleted &&
+            isPortablePath(filePath)
+          );
         })
         .map(async (filePath: string) => {
           const normalizedPath = normalizePath(filePath);
@@ -406,6 +427,11 @@ export default class SyncManager {
         }),
     );
     await this.commitSync(newTreeFiles, treeSha);
+    await this.notifyUnportableFiles(
+      Object.keys(this.metadataStore.data.files).filter(
+        (filePath) => !this.metadataStore.data.files[filePath].deleted,
+      ),
+    );
   }
 
   /**
@@ -525,6 +551,15 @@ export default class SyncManager {
       )),
       ...conflictActions,
     ];
+
+    await this.notifyUnportableFiles([
+      ...Object.keys(remoteMetadata.files).filter(
+        (filePath) => !remoteMetadata.files[filePath].deleted,
+      ),
+      ...Object.keys(this.metadataStore.data.files).filter(
+        (filePath) => !this.metadataStore.data.files[filePath].deleted,
+      ),
+    ]);
 
     if (actions.length === 0) {
       // Nothing to sync
@@ -691,8 +726,11 @@ export default class SyncManager {
           // if they were synced in the past.
           return null;
         }
-        if (isHiddenPath(filePath, this.vault.configDir)) {
-          // Hidden files are never synced, see determineSyncActions
+        if (
+          isHiddenPath(filePath, this.vault.configDir) ||
+          !isPortablePath(filePath)
+        ) {
+          // Hidden and unportable files are never synced, see determineSyncActions
           return null;
         }
         const remoteFile = filesMetadata[filePath];
@@ -989,6 +1027,17 @@ export default class SyncManager {
         !isHiddenPath(action.filePath, this.vault.configDir),
     );
 
+    // Files with names that can't exist on every platform must never be
+    // uploaded, or they'd break syncing on devices that can't create them,
+    // nor downloaded, since writing them might fail or land outside the vault.
+    // Deletes are still allowed so renaming such a file cleans it up remotely.
+    // The user is told about these files on every sync, see notifyUnportableFiles.
+    actions = actions.filter(
+      (action: SyncAction) =>
+        (action.type !== "upload" && action.type !== "download") ||
+        isPortablePath(action.filePath),
+    );
+
     if (!this.settings.syncConfigDir) {
       // Remove all actions that involve the config directory if the user doesn't want to sync it.
       // The manifest file is always synced.
@@ -1010,6 +1059,29 @@ export default class SyncManager {
    * @param filePath normalized path to file
    * @returns String containing the file SHA1 or null in case the file doesn't exist
    */
+  /**
+   * Shows a notice listing the files among filePaths that are not synced
+   * because their names can't exist on every platform, so the user can rename them.
+   * Files that are never synced anyway, like hidden ones, are not listed.
+   *
+   * @param filePaths Paths to check, duplicates are fine
+   */
+  async notifyUnportableFiles(filePaths: string[]) {
+    const unportable = [...new Set(filePaths)].filter(
+      (filePath) =>
+        !isPortablePath(filePath) &&
+        !isHiddenPath(filePath, this.vault.configDir) &&
+        (this.settings.syncConfigDir ||
+          !filePath.startsWith(this.vault.configDir)),
+    );
+    if (unportable.length === 0) {
+      return;
+    }
+    const message = `${unportable.length} file(s) not synced because their names aren't valid on all devices. Rename them to sync them: ${unportable.join(", ")}`;
+    await this.logger.warn(message);
+    new Notice(message, 0);
+  }
+
   async calculateSHA(filePath: string): Promise<string | null> {
     if (!(await this.vault.adapter.exists(filePath))) {
       // The file doesn't exist, can't calculate any SHA

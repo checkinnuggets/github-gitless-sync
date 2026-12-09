@@ -85,6 +85,35 @@ export function isHiddenPath(filePath: string, configDir: string) {
 }
 
 /**
+ * Checks if a path can exist on every platform Obsidian runs on.
+ * Windows is the most restrictive, so a path is portable only if no file
+ * or folder name in it:
+ * - contains < > : " | ? * \ or control characters
+ * - ends with a space or a dot
+ * - is a reserved device name like CON, NUL or COM1, with or without an extension
+ *
+ * @param filePath The path of the file to check
+ * @returns True if the path is portable, false otherwise
+ */
+export function isPortablePath(filePath: string) {
+  return filePath.split("/").every((part) => {
+    if (part === "") {
+      return false;
+    }
+    if (/[<>:"|?*\\\x00-\x1f]/.test(part)) {
+      return false;
+    }
+    if (part.endsWith(" ") || part.endsWith(".")) {
+      return false;
+    }
+    if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i.test(part)) {
+      return false;
+    }
+    return true;
+  });
+}
+
+/**
  * Retries an async function until its return value satisfies a condition or max retries is reached.
  * Uses exponential backoff between retry attempts.
  *
